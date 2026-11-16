@@ -174,7 +174,7 @@ impl Ufs {
     fn override_for(&self, os: Os, token: &str) -> Option<&RootOverride> {
         self.overrides
             .iter()
-            .find(|o| o.root == token && o.os.eq_ignore_ascii_case(os.name()) != o.negate)
+            .find(|o| o.root.eq_ignore_ascii_case(token) && o.os.eq_ignore_ascii_case(os.name()) != o.negate)
     }
 }
 
@@ -196,20 +196,20 @@ pub struct Roots {
 impl Roots {
     fn dir(&self, token: &str) -> Option<PathBuf> {
         match (self.os, token) {
-            (_, "GameInstall") => Some(self.install_dir.clone()),
-            (_, "SteamCloudDocuments") => self.cloud_documents.clone(),
-            (Os::Windows, "WinMyDocuments") => Some(self.windows_user.join("Documents")),
-            (Os::Windows, "WinAppDataLocal") => Some(self.windows_user.join("AppData/Local")),
-            (Os::Windows, "WinAppDataLocalLow") => Some(self.windows_user.join("AppData/LocalLow")),
-            (Os::Windows, "WinAppDataRoaming") => Some(self.windows_user.join("AppData/Roaming")),
-            (Os::Windows, "WinSavedGames") => Some(self.windows_user.join("Saved Games")),
-            (Os::Windows, "WinPictures") => Some(self.windows_user.join("Pictures")),
-            (Os::Windows, "WinDesktop") => Some(self.windows_user.join("Desktop")),
-            (Os::Windows, "WinMusic") => Some(self.windows_user.join("Music")),
-            (Os::Windows, "WinVideos") => Some(self.windows_user.join("Videos")),
-            (Os::Linux, "LinuxHome") => Some(self.home.clone()),
-            (Os::Linux, "LinuxXdgDataHome") => Some(self.xdg_data.clone()),
-            (Os::Linux, "LinuxXdgConfigHome") => Some(self.xdg_config.clone()),
+            (_, t) if t.eq_ignore_ascii_case("GameInstall") => Some(self.install_dir.clone()),
+            (_, t) if t.eq_ignore_ascii_case("SteamCloudDocuments") => self.cloud_documents.clone(),
+            (Os::Windows, t) if t.eq_ignore_ascii_case("WinMyDocuments") => Some(self.windows_user.join("Documents")),
+            (Os::Windows, t) if t.eq_ignore_ascii_case("WinAppDataLocal") => Some(self.windows_user.join("AppData/Local")),
+            (Os::Windows, t) if t.eq_ignore_ascii_case("WinAppDataLocalLow") => Some(self.windows_user.join("AppData/LocalLow")),
+            (Os::Windows, t) if t.eq_ignore_ascii_case("WinAppDataRoaming") => Some(self.windows_user.join("AppData/Roaming")),
+            (Os::Windows, t) if t.eq_ignore_ascii_case("WinSavedGames") => Some(self.windows_user.join("Saved Games")),
+            (Os::Windows, t) if t.eq_ignore_ascii_case("WinPictures") => Some(self.windows_user.join("Pictures")),
+            (Os::Windows, t) if t.eq_ignore_ascii_case("WinDesktop") => Some(self.windows_user.join("Desktop")),
+            (Os::Windows, t) if t.eq_ignore_ascii_case("WinMusic") => Some(self.windows_user.join("Music")),
+            (Os::Windows, t) if t.eq_ignore_ascii_case("WinVideos") => Some(self.windows_user.join("Videos")),
+            (Os::Linux, t) if t.eq_ignore_ascii_case("LinuxHome") => Some(self.home.clone()),
+            (Os::Linux, t) if t.eq_ignore_ascii_case("LinuxXdgDataHome") => Some(self.xdg_data.clone()),
+            (Os::Linux, t) if t.eq_ignore_ascii_case("LinuxXdgConfigHome") => Some(self.xdg_config.clone()),
             _ => None,
         }
     }

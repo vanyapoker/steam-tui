@@ -140,6 +140,32 @@ fn windows_roots_map_into_the_proton_prefix() {
 }
 
 #[test]
+fn cloud_roots_are_case_insensitive_when_scanning_and_resolving() {
+    let temp = Temp::new();
+    let win_roots = roots(temp.path(), Os::Windows);
+    let game_doc = text(r#""ufs" { "savefiles" { "0" {
+        "root" "gameinstall" "path" "RogueCore/Saved/SaveGames" "pattern" "*.sav"
+    } } }"#).unwrap();
+    let ufs = Ufs::parse(&game_doc, Os::Windows).unwrap();
+    let save = win_roots.install_dir.join("RogueCore/Saved/SaveGames/player.sav");
+    fs::create_dir_all(save.parent().unwrap()).unwrap();
+    fs::write(&save, b"progress").unwrap();
+    let mut warnings = Vec::new();
+    let files = layout::scan(&win_roots, &ufs, &mut warnings);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, save);
+    assert_eq!(files[0].name, "%gameinstall%RogueCore/Saved/SaveGames/player.sav");
+    assert_eq!(layout::locate(&win_roots.target(&ufs, &files[0].name).unwrap(), false).unwrap(), Some(save));
+
+    let linux = roots(temp.path(), Os::Linux);
+    let overrides = Ufs::parse(&doc(), Os::Linux).unwrap();
+    let target = linux.target(&overrides, "%winappdatalocal%DDSurvivors/a.sav").unwrap();
+    assert_eq!(target.root_dir, linux.xdg_data);
+    assert_eq!(target.rel, ["dd", "a.sav"]);
+}
+
+#[test]
 fn linux_roots_overrides_and_transforms() {
     let base = Path::new("/lib");
     let r = roots(base, Os::Linux);
