@@ -159,6 +159,88 @@ fn ordinary_update_removes_only_unchanged_obsolete_managed_files() {
     assert_eq!(fs::read(s.install.join("save.dat")).unwrap(), b"save");
 }
 
+fn update_layout(files: Vec<DepotFile>) -> Layout {
+    let mut layout = layout_of(files);
+    for planned in &layout.files {
+        layout
+            .old_files
+            .insert(planned.file.path.clone(), planned.file.clone());
+    }
+    layout
+}
+
+#[test]
+fn update_keeps_verified_files_in_place_and_repairs_only_bad_files() {
+    let temp = Temp::new();
+    let s = session(temp.path());
+    let archive = s.install.join("archive");
+    let bytes = vec![42; 16 * 1024 * 1024];
+    fs::write(&archive, &bytes).unwrap();
+    fs::set_permissions(&archive, fs::Permissions::from_mode(0o644)).unwrap();
+    let inode = fs::metadata(&archive).unwrap().ino();
+    let files = vec![
+        file("archive", &bytes),
+        file("bad", b"good"),
+        file("missing", b"new"),
+    ];
+    fs::write(s.install.join("bad"), b"mods").unwrap();
+    fs::set_permissions(s.install.join("bad"), fs::Permissions::from_mode(0o644)).unwrap();
+    let scan = |mode| {
+        let mut layout = update_layout(files.clone());
+        let start = std::time::Instant::now();
+        s.retain_verified(
+            &mut layout,
+            mode,
+            &CancellationToken::new(),
+            &VerifyProgress::default(),
+        )
+        .unwrap();
+        eprintln!("16 MiB update scan ({mode:?}): {:?}", start.elapsed());
+        assert_eq!(layout.verify_bytes(), 7);
+        assert_eq!(layout.download_bytes, 7);
+        layout
+    };
+    scan(VerifyMode::Full);
+    let layout = scan(VerifyMode::Quick);
+    staged(&s, &layout, &[("bad", b"good"), ("missing", b"new")]);
+    let (game, preserved) = s.commit(&layout).unwrap();
+    assert_eq!(game.size_bytes, Some(bytes.len() as u64 + 7));
+    assert_eq!(fs::metadata(archive).unwrap().ino(), inode);
+    assert_eq!(fs::read(s.install.join("bad")).unwrap(), b"good");
+    assert_eq!(fs::read(s.install.join("missing")).unwrap(), b"new");
+    assert!(preserved.is_some());
+}
+
+#[test]
+fn update_rejects_replaced_files_before_commit_and_invalidates_cached_hashes() {
+    let temp = Temp::new();
+    let s = session(temp.path());
+    let path = s.install.join("data");
+    fs::write(&path, b"good").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let scan = || {
+        let mut layout = update_layout(vec![file("data", b"good")]);
+        s.retain_verified(
+            &mut layout,
+            VerifyMode::Quick,
+            &CancellationToken::new(),
+            &VerifyProgress::default(),
+        )
+        .unwrap();
+        layout
+    };
+    let layout = scan();
+    assert_eq!(layout.verify_files(), 0);
+    staged(&s, &layout, &[]);
+    let replacement = s.install.join("replacement");
+    fs::write(&replacement, b"mods").unwrap();
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::rename(replacement, &path).unwrap();
+    assert!(s.commit(&layout).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"mods");
+    assert_eq!(scan().verify_files(), 1);
+}
+
 #[test]
 fn commit_reports_every_operation_and_installs_many_files() {
     let temp = Temp::new();
@@ -836,6 +918,7 @@ fn user_config_and_unknown_manifest_keys_survive_manifest_rewrite() {
         download_bytes: 3,
         install_scripts: false,
         active: None,
+        retained: Vec::new(),
         removed: Vec::new(),
         old_depots: BTreeMap::new(),
     };

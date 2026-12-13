@@ -505,6 +505,112 @@ impl Session {
         Ok(())
     }
 
+    /// Bind a verified digest to this exact inode version. ctime also changes
+    /// when a writer restores the original modification time.
+    fn fingerprint(file: &DepotFile, meta: &fs::Metadata) -> [u8; 20] {
+        let mut hash = crate::content::Sha1Stream::new();
+        hash.update(&file.sha1.expect("layout validates regular file hashes"));
+        for value in [
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mode() as u64,
+            meta.mtime() as u64,
+            meta.mtime_nsec() as u64,
+            meta.ctime() as u64,
+            meta.ctime_nsec() as u64,
+        ] {
+            hash.update(&value.to_le_bytes());
+        }
+        hash.finalize()
+    }
+
+    /// Only unchanged regular files can stay in place. A cache miss costs
+    /// one sequential hash, not a second copy and a commit-time rehash.
+    pub(super) fn retain_verified(
+        &self,
+        layout: &mut Layout,
+        mode: VerifyMode,
+        cancel: &CancellationToken,
+        progress: &VerifyProgress,
+    ) -> Result<()> {
+        // Proton permissions depend on the contents of the new tool manifest.
+        if layout
+            .files
+            .iter()
+            .any(|p| p.file.path == Path::new("toolmanifest.vdf"))
+        {
+            return Ok(());
+        }
+        let cache = self.stage.with_extension("verified-v1");
+        // Fixed-width SHA1 fingerprints; partial records cannot match.
+        let cached = if mode == VerifyMode::Quick {
+            bounded_read(&cache, 64 * 1024 * 1024).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let known: HashSet<_> = cached.as_chunks::<20>().0.iter().collect();
+        let retained: Vec<_> = (0..layout.files.len())
+            .map(|_| std::sync::OnceLock::new())
+            .collect();
+        parallel(layout.files.len(), |index| {
+            super::check_cancel(cancel)?;
+            let file = &layout.files[index].file;
+            if file.flags & (64 | 512) != 0 {
+                return Ok(());
+            }
+            let mut scanned = 0;
+            if file.flags & (3 | 256) == 0
+                && layout.old_files.get(&file.path).is_some_and(|old| {
+                    old.flags == file.flags && old.size == file.size && old.sha1 == file.sha1
+                })
+            {
+                let path = fsafe::checked(&self.install, &file.path, false)?;
+                if let Ok(meta) = fs::symlink_metadata(&path)
+                    && meta.is_file()
+                    && meta.len() == file.size
+                    && meta.mode() & 0o7777 == self.file_mode(file, false)
+                {
+                    let stamp = Self::fingerprint(file, &meta);
+                    let valid = if known.contains(&stamp) {
+                        true
+                    } else {
+                        let hash = fsafe::hash_file_progress(&path, file.size, cancel, &|bytes| {
+                            progress.add_bytes(bytes)
+                        })?;
+                        if hash.is_some() {
+                            scanned = file.size;
+                        }
+                        hash == file.sha1
+                            && Self::fingerprint(file, &fs::symlink_metadata(&path)?) == stamp
+                    };
+                    if valid {
+                        let _ = retained[index].set(stamp);
+                    }
+                }
+            }
+            progress.add_bytes(file.size - scanned);
+            progress.finish_file();
+            Ok(())
+        })?;
+        let mut active = std::collections::BTreeSet::new();
+        for (index, stamp) in retained.into_iter().enumerate() {
+            if let Some(stamp) = stamp.into_inner() {
+                layout.retained.push((index, stamp));
+            } else {
+                active.insert(layout.files[index].file.path.clone());
+            }
+        }
+        layout.active = Some(active);
+        layout.update_download_bytes();
+        // A missing or unwritable cache only costs another hash next time.
+        let stamps: Vec<_> = layout.retained.iter().map(|(_, stamp)| *stamp).collect();
+        if stamps.as_flattened() != cached {
+            let _ = fsafe::atomic_write(&cache, stamps.as_flattened());
+        }
+        Ok(())
+    }
+
     pub(super) fn preflight(&self, layout: &Layout, cancel: &CancellationToken) -> Result<()> {
         let mut needed = 0u64;
         let (_, block_size) = fsafe::space_info(&self.library)?;
@@ -667,7 +773,7 @@ impl Session {
                 // The old chunk is verified. Share its blocks when the
                 // filesystem can, which avoids rewriting unchanged game data.
                 if !self.clone_chunk(&candidate, old.offset, &staged, chunk) {
-                    self.write_chunk(path, chunk, &bytes)?;
+                    self.write_chunk_data(path, chunk, &bytes)?;
                 }
                 return Ok(true);
             }
@@ -707,6 +813,7 @@ impl Session {
     /// chunk from disk (`reuse_chunk`), so data lost or torn by a crash is
     /// detected and downloaded again, and one filesystem barrier in
     /// `finish_stage` makes the stage durable before anything is committed.
+    #[cfg(test)]
     pub(super) fn write_chunk(&self, path: &Path, chunk: &DepotChunk, bytes: &[u8]) -> Result<()> {
         crate::content::verify_chunk(chunk, bytes)?;
         self.write_chunk_data(path, chunk, bytes)
@@ -826,13 +933,7 @@ impl Session {
     }
 
     fn apply_permissions(&self, file: &DepotFile, path: &Path) -> Result<()> {
-        // Steam makes every file of a container runtime executable; its depots carry no flags.
-        let tool = self
-            .request
-            .plan
-            .install_dir_name
-            .starts_with("SteamLinuxRuntime");
-        self.set_file_permissions(file, path, tool)
+        self.set_file_permissions(file, path, false)
     }
 
     fn apply_tool_permissions(&self, file: &DepotFile, path: &Path) -> Result<()> {
@@ -840,18 +941,28 @@ impl Session {
     }
 
     fn set_file_permissions(&self, file: &DepotFile, path: &Path, tool: bool) -> Result<()> {
+        fs::set_permissions(path, fs::Permissions::from_mode(self.file_mode(file, tool)))?;
+        Ok(())
+    }
+
+    fn file_mode(&self, file: &DepotFile, tool: bool) -> u32 {
+        // Container runtime depots carry no executable flags.
+        let tool = tool
+            || self
+                .request
+                .plan
+                .install_dir_name
+                .starts_with("SteamLinuxRuntime");
         let mode = if file.flags & 32 != 0 || tool {
             0o755
         } else {
             0o644
         };
-        let mode = if file.flags & 8 != 0 {
+        if file.flags & 8 != 0 {
             mode & !0o222
         } else {
             mode
-        };
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-        Ok(())
+        }
     }
 
     /// Checks every staged regular file in parallel, then creates symlinks.
@@ -1293,6 +1404,16 @@ impl Session {
             .filter(|p| !self.steamapps.join(p).exists())
             .collect();
         journal.created_dirs.sort_by_key(|p| p.components().count());
+        for &(index, stamp) in &layout.retained {
+            let file = &layout.files[index].file;
+            let path = fsafe::checked(&self.install, &file.path, true)?;
+            if Self::fingerprint(file, &fs::symlink_metadata(path)?) != stamp {
+                return Err(failure(format!(
+                    "Verified file changed during update: {}; retry the update",
+                    file.path.display()
+                )));
+            }
+        }
         save_journal(&self.stage, &journal)?;
         progress.start(
             (journal.operations.len() + journal.operations.iter().filter(|o| !o.remove).count())

@@ -713,6 +713,8 @@ struct Layout {
     download_bytes: u64,
     install_scripts: bool,
     active: Option<std::collections::BTreeSet<PathBuf>>,
+    /// Files verified in place, by layout index and disk fingerprint.
+    retained: Vec<(usize, [u8; 20])>,
     removed: Vec<PathBuf>,
     old_depots: BTreeMap<PathBuf, u32>,
 }
@@ -755,12 +757,16 @@ impl Layout {
         }
         self.reconcile_removals(allowed);
         self.active = Some(active);
+        self.update_download_bytes();
+        Ok(())
+    }
+
+    fn update_download_bytes(&mut self) {
         self.download_bytes = self
             .active_files()
             .flat_map(|p| &p.file.chunks)
             .map(|c| u64::from(c.compressed_size))
             .sum();
-        Ok(())
     }
 
     fn reconcile_removals(&mut self, allowed: &std::collections::BTreeSet<u32>) {
@@ -905,6 +911,7 @@ impl Layout {
             download_bytes,
             install_scripts,
             active: None,
+            retained: Vec::new(),
             removed: Vec::new(),
             old_depots,
         })
@@ -1161,18 +1168,29 @@ async fn run_inner(
         }
     }
     let mut layout = Layout::new(manifests, old)?;
+    let mode = VerifyMode::from_environment();
     if let Some(scope) = session.dlc_scope() {
         layout.restrict_to_dlc(scope)?;
     } else {
         let managed = layout.old_depots.values().copied().collect();
         layout.reconcile_removals(&managed);
+        if !layout.old_files.is_empty() {
+            let s = Arc::clone(&session);
+            let token = cancel.clone();
+            let scan = Arc::new(VerifyProgress::default());
+            let counters = Arc::clone(&scan);
+            status.total_bytes = layout.bytes;
+            let files = layout.verify_files();
+            let job = blocking(move || {
+                s.retain_verified(&mut layout, mode, &token, &counters)?;
+                Ok(layout)
+            });
+            layout = poll_verify(job, &scan, files, progress, status).await?;
+            status.completed_bytes = 0;
+        }
     }
     let layout = Arc::new(layout);
-    status.total_bytes = if session.dlc_scope().is_some() {
-        layout.verify_bytes()
-    } else {
-        layout.bytes
-    };
+    status.total_bytes = layout.verify_bytes();
     status.total_download_bytes = layout.download_bytes;
     status.message = "Checking verified staging data, collisions and required disk space".into();
     report(progress, status);
@@ -1186,7 +1204,6 @@ async fn run_inner(
     // pipeline instead of paying a blocking round trip and an idle pipeline each.
     let mut last_report = std::time::Instant::now();
     let verify = Arc::new(VerifyProgress::default());
-    let mode = VerifyMode::from_environment();
     let mut early =
         (mode == VerifyMode::Full).then(|| EarlyVerifier::new(&session, &layout, cancel, &verify));
     let mut ledger = StagedLedger::default();
@@ -1274,7 +1291,7 @@ async fn run_inner(
         }
     };
     status.phase = InstallPhase::Finished;
-    status.completed_bytes = layout.bytes;
+    status.completed_bytes = status.total_bytes;
     status.message = "Installed".into();
     if let Some(path) = preserved {
         status.message.push_str(&format!(
@@ -1307,8 +1324,13 @@ async fn poll_verify<T>(
             result = &mut job => return result,
             _ = tick.tick() => {
                 let (bytes, files, _) = verify.snapshot();
-                status.verify_bytes_done = bytes.min(status.verify_bytes_total);
-                status.message = format!("{files}/{verify_files} files");
+                if status.phase == InstallPhase::Preparing {
+                    status.completed_bytes = bytes.min(status.total_bytes);
+                    status.message = format!("Checking installed files: {files}/{verify_files}");
+                } else {
+                    status.verify_bytes_done = bytes.min(status.verify_bytes_total);
+                    status.message = format!("{files}/{verify_files} files");
+                }
                 report(progress, status);
             }
         }
